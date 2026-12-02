@@ -144,6 +144,7 @@ from litellm.proxy.auth.network import TrustedProxyConfig, resolve_network_conte
 from litellm.proxy.auth.oauth2_check import Oauth2Handler
 from litellm.proxy.auth.oauth2_proxy_hook import handle_oauth2_proxy_request
 from litellm.proxy.auth.resolvers import CredentialRef, Principal
+from litellm.proxy.auth.resolvers.exceptions import KeyNotFoundError
 from litellm.proxy.auth.resolvers.grants import (
     GrantResolver,
     LookupDegraded,
@@ -3132,18 +3133,46 @@ async def user_api_key_auth_builder(
                             type(api_key) if api_key is not None else "None"
                         )
                     )
+                original_api_key_for_yunguan: Final = api_key
                 if api_key.startswith("sk-"):
                     api_key = hash_token(token=api_key)
 
-                with tracer.trace("litellm.proxy.auth.get_key_object_from_db"):
-                    valid_token = IdentityStore.key_from_principal(
-                        await IdentityStore(
-                            prisma_client,
-                            user_api_key_cache,
-                            parent_otel_span=parent_otel_span,
-                            proxy_logging_obj=proxy_logging_obj,
-                        ).resolve(hashed_token=api_key)
+                try:
+                    with tracer.trace("litellm.proxy.auth.get_key_object_from_db"):
+                        valid_token = IdentityStore.key_from_principal(
+                            await IdentityStore(
+                                prisma_client,
+                                user_api_key_cache,
+                                parent_otel_span=parent_otel_span,
+                                proxy_logging_obj=proxy_logging_obj,
+                            ).resolve(hashed_token=api_key)
+                        )
+                except KeyNotFoundError as e:
+                    if not general_settings.get("enable_yunguan_auth", False):
+                        raise
+
+                    from litellm.proxy.auth.yunguan_auth import yunguan_auth_fallback
+
+                    model_for_yunguan: Final = _get_model_from_request_context(
+                        request_data=request_data,
+                        route=route,
+                        request=request,
                     )
+                    yunguan_valid_token, yunguan_error_code = await yunguan_auth_fallback(
+                        api_key=original_api_key_for_yunguan,
+                        model=model_for_yunguan,
+                        general_settings=general_settings,
+                        prisma_client=prisma_client,
+                        user_api_key_cache=user_api_key_cache,
+                        proxy_logging_obj=proxy_logging_obj,
+                        parent_otel_span=parent_otel_span,
+                    )
+                    if yunguan_valid_token is None:
+                        error_suffix: Final = f"ZJIC.{yunguan_error_code}" if yunguan_error_code else "YUNGUAN_FAILED"
+                        e.message = f"{e.message}.{error_suffix}."
+                        e.args = (e.message,)
+                        raise
+                    valid_token = yunguan_valid_token
                 # update end-user params on valid token
                 # These can change per request - it's important to update them here
                 valid_token.end_user_id = end_user_params.get("end_user_id")
