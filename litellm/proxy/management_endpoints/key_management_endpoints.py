@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeVar, c
 import fastapi
 import yaml
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi.responses import JSONResponse
 from pydantic import ConfigDict, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
@@ -2594,11 +2595,29 @@ async def generate_key_fn(
                 user_api_key_dict.user_id,
             )
 
+        from litellm.proxy.auth.yunguan_auth import YUNGUAN_SK_SYNC_ACTOR, prepare_yunguan_controller_key
+
+        registration: Final = (
+            await prepare_yunguan_controller_key(
+                data,
+                user_api_key_dict,
+                _general_settings(),
+                prisma_client,
+                user_api_key_cache,
+            )
+            if litellm_changed_by == YUNGUAN_SK_SYNC_ACTOR
+            else None
+        )
+        if registration is not None and await registration.already_registered(prisma_client):
+            return JSONResponse({"team_id": registration.team_id})
+        key_data: Final = (
+            data.model_copy(update={"team_id": registration.team_id}) if registration is not None else data
+        )
         team_table: LiteLLM_TeamTableCachedObj | None = None
-        if data.team_id is not None:
+        if key_data.team_id is not None:
             try:
                 team_table = await get_team_object(
-                    team_id=data.team_id,
+                    team_id=key_data.team_id,
                     prisma_client=prisma_client,
                     user_api_key_cache=user_api_key_cache,
                     parent_otel_span=user_api_key_dict.parent_otel_span,
@@ -2610,38 +2629,46 @@ async def generate_key_fn(
                 if not _is_proxy_admin:
                     raise HTTPException(
                         status_code=400,
-                        detail=f"Team not found for team_id={data.team_id}. Non-admin users cannot create keys for non-existent teams.",
+                        detail=f"Team not found for team_id={key_data.team_id}. Non-admin users cannot create keys for non-existent teams.",
                     )
 
         key_generation_check(
             team_table=team_table,
             user_api_key_dict=user_api_key_dict,
-            data=data,
+            data=key_data,
             route=KeyManagementRoutes.KEY_GENERATE,
         )
 
         if team_table is not None:
             await _check_team_key_limits(
                 team_table=team_table,
-                data=data,
+                data=key_data,
                 prisma_client=prisma_client,
             )
 
         # Validate key against project limits if project_id is set
-        if data.project_id is not None:
+        if key_data.project_id is not None:
             await _check_project_key_limits(
-                project_id=data.project_id,
-                data=data,
+                project_id=key_data.project_id,
+                data=key_data,
                 prisma_client=prisma_client,
                 user_api_key_cache=user_api_key_cache,
             )
 
-        return await _common_key_generation_helper(
-            data=data,
-            user_api_key_dict=user_api_key_dict,
-            litellm_changed_by=litellm_changed_by,
-            team_table=team_table,
-        )
+        try:
+            generated: Final = await _common_key_generation_helper(
+                data=key_data,
+                user_api_key_dict=user_api_key_dict,
+                litellm_changed_by=litellm_changed_by,
+                team_table=team_table,
+            )
+        except Exception:
+            if registration is not None and await registration.already_registered(prisma_client):
+                return JSONResponse({"team_id": registration.team_id})
+            raise
+        if registration is not None:
+            return JSONResponse({"team_id": registration.team_id})
+        return generated
 
     except Exception as e:
         verbose_proxy_logger.exception("litellm.proxy.proxy_server.generate_key_fn(): Exception occured - %s", e)

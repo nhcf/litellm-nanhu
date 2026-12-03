@@ -14,20 +14,24 @@
 import hashlib
 from contextlib import contextmanager
 from datetime import timezone
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from fastapi import Request
+from fastapi import HTTPException, Request
 
-from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
+from litellm.proxy._types import GenerateKeyRequest, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.yunguan_auth import (
     YunguanAuthConfig,
     YunguanAuthResponse,
+    YunguanControllerKeyRegistration,
     create_or_get_key_for_yunguan,
     get_or_create_team_for_yunguan,
     hash_token,
+    prepare_yunguan_controller_key,
     verify_sk_with_yunguan,
     yunguan_auth_fallback,
 )
@@ -717,3 +721,64 @@ async def test_yunguan_failure_keeps_business_error_code():
 
     fallback.assert_awaited_once()
     validate.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_controller_key_registration_reuses_project_team_and_checks_existing_key(
+    mock_prisma_client, mock_user_api_key_cache
+):
+    key: Final = "sk-controller-registration-test"
+    metadata: Final = {"yunguan_sk": True, "yunguan_project_id": "qa-project"}
+    actor: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, api_key=LITELLM_PROXY_MASTER_KEY_ALIAS)
+    mock_prisma_client.db.litellm_teamtable.find_first = AsyncMock(return_value=SimpleNamespace(team_id="test-team"))
+    registration: Final = await prepare_yunguan_controller_key(
+        GenerateKeyRequest(key=key, metadata=metadata),
+        actor,
+        {"enable_yunguan_auth": True},
+        mock_prisma_client,
+        mock_user_api_key_cache,
+    )
+    assert registration.team_id == "test-team"
+    mock_prisma_client.db.litellm_verificationtoken.find_unique = AsyncMock(
+        side_effect=[None, SimpleNamespace(team_id=registration.team_id, metadata=metadata)]
+    )
+    assert not await registration.already_registered(mock_prisma_client)
+    assert await registration.already_registered(mock_prisma_client)
+    mock_prisma_client.db.litellm_verificationtoken.find_unique.assert_awaited_with(
+        where={"token": hashlib.sha256(key.encode()).hexdigest()}
+    )
+
+
+@pytest.mark.asyncio
+async def test_controller_header_with_an_admin_virtual_key_cannot_register_yunguan_keys(
+    mock_prisma_client, mock_user_api_key_cache
+):
+    with pytest.raises(HTTPException) as error:
+        await prepare_yunguan_controller_key(
+            GenerateKeyRequest(
+                key="sk-controller-registration-test",
+                metadata={"yunguan_sk": True, "yunguan_project_id": "qa-project"},
+            ),
+            UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, api_key="sk-admin-virtual-key"),
+            {"enable_yunguan_auth": True},
+            mock_prisma_client,
+            mock_user_api_key_cache,
+        )
+    assert error.value.status_code == 403
+    mock_prisma_client.db.litellm_teamtable.find_first.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "team_id,project_id", [(None, "qa-project"), ("other-team", "qa-project"), ("test-team", "other")]
+)
+@pytest.mark.asyncio
+async def test_controller_registration_rejects_existing_key_with_different_binding(
+    team_id, project_id, mock_prisma_client
+):
+    registration: Final = YunguanControllerKeyRegistration("qa-project", "test-team", "hashed-token")
+    mock_prisma_client.db.litellm_verificationtoken.find_unique = AsyncMock(
+        return_value=SimpleNamespace(team_id=team_id, metadata={"yunguan_sk": True, "yunguan_project_id": project_id})
+    )
+    with pytest.raises(HTTPException) as error:
+        await registration.already_registered(mock_prisma_client)
+    assert error.value.status_code == 409

@@ -4,14 +4,15 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Final, Self
+from uuid import NAMESPACE_URL, uuid5
 
 import httpx
+from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, field_validator
 
 from litellm._logging import verbose_proxy_logger
-from litellm._uuid import uuid
-from litellm.constants import LITELLM_PROXY_ADMIN_NAME
-from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.constants import LITELLM_PROXY_ADMIN_NAME, LITELLM_PROXY_MASTER_KEY_ALIAS, MINIMUM_CUSTOM_KEY_LENGTH
+from litellm.proxy._types import GenerateKeyRequest, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import cache_key_object, get_key_object
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 
@@ -21,6 +22,7 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient, ProxyLogging
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
+YUNGUAN_SK_SYNC_ACTOR: Final = "sk-sync-job"
 
 
 def hash_token(token: str) -> str:
@@ -135,9 +137,15 @@ async def verify_sk_with_yunguan(
             return None, "YUNGUAN_EXCEPTION"
 
 
+@dataclass(frozen=True)
+class YunguanTeamMetadata:
+    sk_type: str
+    project_sk_id: int | None = None
+
+
 async def get_or_create_team_for_yunguan(
     project_id: str,
-    yunguan_response: YunguanAuthResponse,
+    yunguan_response: YunguanAuthResponse | YunguanTeamMetadata,
     prisma_client: PrismaClient,
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging | None = None,
@@ -157,7 +165,7 @@ async def get_or_create_team_for_yunguan(
         verbose_proxy_logger.info(f"查找到现有 Team: project={project_id}, team={existing_team_id}")
         return existing_team_id
 
-    new_team_id: Final = str(uuid.uuid4())
+    new_team_id: Final = str(uuid5(NAMESPACE_URL, f"https://litellm.ai/yunguan/team/{project_id}"))
     team_data: Final = prisma_client.jsonify_team_object(
         db_data={
             "team_id": new_team_id,
@@ -167,7 +175,11 @@ async def get_or_create_team_for_yunguan(
             "metadata": {
                 "yunguan_project_id": project_id,
                 "yunguan_source": True,
-                "yunguan_project_sk_id": yunguan_response.project_sk_id,
+                **(
+                    {"yunguan_project_sk_id": yunguan_response.project_sk_id}
+                    if yunguan_response.project_sk_id is not None
+                    else {}
+                ),
                 "yunguan_sk_type": yunguan_response.sk_type,
             },
         }
@@ -194,6 +206,67 @@ async def get_or_create_team_for_yunguan(
     await user_api_key_cache.async_set_cache(cache_key, created_team_id)
     verbose_proxy_logger.info(f"运管 Team 创建成功: project={project_id}, team_id={created_team_id}")
     return created_team_id
+
+
+@dataclass(frozen=True)
+class YunguanControllerKeyRegistration:
+    project_id: str
+    team_id: str
+    token_hash: str
+
+    async def already_registered(self, prisma_client: PrismaClient) -> bool:
+        row: Final = await prisma_client.db.litellm_verificationtoken.find_unique(
+            where={"token": self.token_hash},
+        )
+        if row is None:
+            return False
+        metadata: Final = row.metadata
+        if (
+            row.team_id != self.team_id
+            or not isinstance(metadata, Mapping)
+            or metadata.get("yunguan_sk") is not True
+            or metadata.get("yunguan_project_id") != self.project_id
+        ):
+            raise HTTPException(status_code=409, detail="Key already exists with a different Yunguan project or Team")
+        return True
+
+
+async def prepare_yunguan_controller_key(
+    data: GenerateKeyRequest,
+    actor: UserAPIKeyAuth,
+    general_settings: Mapping[str, object],
+    prisma_client: PrismaClient,
+    user_api_key_cache: UserApiKeyCache,
+) -> YunguanControllerKeyRegistration:
+    if actor.user_role != LitellmUserRoles.PROXY_ADMIN or actor.api_key != LITELLM_PROXY_MASTER_KEY_ALIAS:
+        raise HTTPException(status_code=403, detail="Yunguan controller key sync requires the master key")
+    if general_settings.get("enable_yunguan_auth") is not True:
+        raise HTTPException(status_code=403, detail="Yunguan authentication is disabled")
+
+    key: Final = data.key
+    metadata: Final = _JSON_OBJECT.validate_python(data.metadata or {})
+    project_id: Final = metadata.get("yunguan_project_id")
+    sk_type: Final = metadata.get("yunguan_sk_type")
+    if (
+        not isinstance(key, str)
+        or not key.startswith("sk-")
+        or len(key) < MINIMUM_CUSTOM_KEY_LENGTH
+        or metadata.get("yunguan_sk") is not True
+        or not isinstance(project_id, str)
+        or not project_id.strip()
+    ):
+        raise HTTPException(status_code=400, detail="Yunguan sync requires a valid SK and project ID")
+
+    team_id: Final = await get_or_create_team_for_yunguan(
+        project_id=project_id,
+        yunguan_response=YunguanTeamMetadata(sk_type=sk_type if isinstance(sk_type, str) else ""),
+        prisma_client=prisma_client,
+        user_api_key_cache=user_api_key_cache,
+        proxy_logging_obj=None,
+    )
+    if data.team_id is not None and data.team_id != team_id:
+        raise HTTPException(status_code=409, detail="Requested Team does not match the Yunguan project")
+    return YunguanControllerKeyRegistration(project_id, team_id, hash_token(key))
 
 
 async def create_or_get_key_for_yunguan(
