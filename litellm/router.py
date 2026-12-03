@@ -9733,6 +9733,17 @@ class Router:
 
         return None
 
+    def _check_synced_team_model(self, model: str, allowed: set[str]) -> None:
+        # This also runs for router-chosen fallbacks and pre-routing model rewrites.
+        resolved = (litellm.model_alias_map or {}).get(model, model)
+        resolved = self._get_model_from_alias(resolved) or resolved
+        if resolved not in allowed:
+            raise litellm.PermissionDeniedError(
+                message=f"Team not allowed to access model {model}",
+                model=model,
+                llm_provider="",
+            )
+
     def _common_checks_available_deployment(
         self,
         model: str,
@@ -9753,12 +9764,22 @@ class Router:
         """
 
         request_team_id: Optional[str] = None
+        synced_team_models: Optional[set[str]] = None
         if request_kwargs is not None:
             metadata = request_kwargs.get("metadata") or {}
             litellm_metadata = request_kwargs.get("litellm_metadata") or {}
             request_team_id = metadata.get(
                 "user_api_key_team_id"
             ) or litellm_metadata.get("user_api_key_team_id")
+            auth = metadata.get("user_api_key_auth") or litellm_metadata.get(
+                "user_api_key_auth"
+            )
+            team_metadata = getattr(auth, "team_metadata", None) or {}
+            if team_metadata.get("yunguan_model_project_synced") is True:
+                allowed = getattr(auth, "team_models", None) or []
+                if allowed:
+                    synced_team_models = set(allowed)
+                    self._check_synced_team_model(model, synced_team_models)
         # check if aliases set on litellm model alias map
         if specific_deployment is True:
             return model, self._get_deployment_by_litellm_model(model=model)
@@ -9838,6 +9859,8 @@ class Router:
             ):
                 fallback_model = self._get_first_default_fallback()
                 if fallback_model:
+                    if synced_team_models is not None:
+                        self._check_synced_team_model(fallback_model, synced_team_models)
                     verbose_router_logger.info(
                         f"Model '{model}' not found. Attempting to use default fallback model '{fallback_model}'."
                     )

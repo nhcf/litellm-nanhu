@@ -10,15 +10,18 @@
     yunguan_auth_path: "/apis/control-zjic/projectSk/check"
 """
 
+import json
+import os
 import sys
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
+from uuid import NAMESPACE_URL, uuid5
+
 import httpx
 
 from litellm._logging import verbose_proxy_logger
-from litellm._uuid import uuid
 from litellm.constants import LITELLM_PROXY_ADMIN_NAME
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import _cache_key_object, get_key_object
@@ -29,6 +32,9 @@ if TYPE_CHECKING:
 else:
     PrismaClient = Any
     ProxyLogging = Any
+
+
+SYNCED_MODEL_PROJECT = "yunguan_model_project_synced"
 
 
 def hash_token(token: str) -> str:
@@ -43,6 +49,7 @@ class YunguanAuthConfig:
     base_url: str
     auth_path: str = "/apis/control-zjic/projectSk/check"
     timeout: float = 10.0
+    require_synced_model_projects: bool = False
 
     @classmethod
     def from_general_settings(
@@ -65,6 +72,9 @@ class YunguanAuthConfig:
                 "yunguan_auth_path", "/apis/control-zjic/projectSk/check"
             ),
             timeout=general_settings.get("yunguan_timeout", 10.0),
+            require_synced_model_projects=general_settings.get(
+                "yunguan_require_synced_model_projects", False
+            ),
         )
 
 
@@ -221,6 +231,40 @@ async def verify_sk_with_yunguan(
             return None, "YUNGUAN_EXCEPTION"
 
 
+async def is_yunguan_model_project(project_id: str, config: YunguanAuthConfig) -> bool:
+    """Look up catalog membership across all quota states on a key's first use."""
+    headers = {}
+    for header, env in (
+        ("Authorization", "YUNGUAN_MODEL_PROJECT_SSO_AUTHORIZATION"),
+        ("Cookie", "YUNGUAN_MODEL_PROJECT_SSO_COOKIE"),
+        ("X-Portalid", "YUNGUAN_MODEL_PROJECT_SSO_PORTAL_ID"),
+    ):
+        value = os.getenv(env, "").strip()
+        if value:
+            headers[header] = value
+    if not (headers.get("Authorization") or headers.get("Cookie")):
+        raise ValueError("ZJIC model project SSO credentials are required")
+
+    url = f"{config.base_url.rstrip('/')}/apis/control-zjic/subMission/listMaasModelProjects"
+    async with httpx.AsyncClient(timeout=config.timeout) as client:
+        response = await client.post(
+            url,
+            json={"pageNumber": 1, "pageSize": 10, "projectIds": [project_id]},
+            headers=headers,
+        )
+        response.raise_for_status()
+        body = response.json()
+    if body.get("code") != "200":
+        raise ValueError("ZJIC rejected the model project lookup")
+    result = body["data"]["result"]
+    total = body["data"]["page"]["total"]
+    if not isinstance(result, list) or total != len(result) or total > 1:
+        raise ValueError("Invalid ZJIC model project lookup result")
+    if result and result[0].get("projectId") != project_id:
+        raise ValueError("Unexpected project in ZJIC model project lookup")
+    return bool(result)
+
+
 async def get_or_create_team_for_yunguan(
     project_id: str,
     yunguan_response: YunguanAuthResponse,
@@ -264,7 +308,7 @@ async def get_or_create_team_for_yunguan(
         return team_id
 
     # 3. 创建新 Team
-    new_team_id = str(uuid.uuid4())
+    new_team_id = str(uuid5(NAMESPACE_URL, f"zjic:project:{project_id}"))
 
     team_data = {
         "team_id": new_team_id,
@@ -539,15 +583,35 @@ async def yunguan_auth_fallback(
         f"quota_used={yunguan_response.quota_used}, token_total={yunguan_response.token_total}"
     )
 
-    # 5. 获取或创建 Team
+    # 5. Resolve the project team before creating a key.
+    team_id: Optional[str] = None
     try:
-        team_id = await get_or_create_team_for_yunguan(
-            project_id=project_id,
-            yunguan_response=yunguan_response,
-            prisma_client=prisma_client,
-            user_api_key_cache=user_api_key_cache,
-            proxy_logging_obj=proxy_logging_obj,
-        )
+        if config.require_synced_model_projects:
+            teams = await prisma_client.db.litellm_teamtable.find_many(
+                where={"team_alias": project_id}, take=2
+            )
+            if len(teams) > 1:
+                return None, "YUNGUAN_TEAM_CONFLICT"
+            team = teams[0] if teams else None
+            metadata = (team.metadata or {}) if team else {}
+            if isinstance(metadata, str):
+                metadata = json.loads(metadata)
+            if team and metadata.get("yunguan_project_id") != project_id:
+                return None, "YUNGUAN_TEAM_CONFLICT"
+            if metadata.get(SYNCED_MODEL_PROJECT) is True:
+                if team.blocked:
+                    return None, "YUNGUAN_TEAM_BLOCKED"
+                team_id = str(team.team_id)
+            elif await is_yunguan_model_project(project_id, config):
+                return None, "YUNGUAN_TEAM_NOT_SYNCED"
+        if team_id is None:
+            team_id = await get_or_create_team_for_yunguan(
+                project_id=project_id,
+                yunguan_response=yunguan_response,
+                prisma_client=prisma_client,
+                user_api_key_cache=user_api_key_cache,
+                proxy_logging_obj=proxy_logging_obj,
+            )
     except Exception as e:
         verbose_proxy_logger.error(f"获取/创建运管 Team 失败: {e}")
         return None, "YUNGUAN_TEAM_ERROR"
@@ -564,4 +628,10 @@ async def yunguan_auth_fallback(
         parent_otel_span=parent_otel_span,
     )
 
+    if (
+        config.require_synced_model_projects
+        and user_api_key_auth is not None
+        and user_api_key_auth.team_id != team_id
+    ):
+        return None, "YUNGUAN_KEY_TEAM_MISMATCH"
     return user_api_key_auth, None

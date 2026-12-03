@@ -480,3 +480,91 @@ class TestYunguanAuthFallback:
             await yunguan_auth_fallback("sk-t", ["model-a", "model-b"], gs,
                                         mock_prisma_client, mock_user_api_key_cache)
         assert mock_verify.call_args.kwargs["model_name"] == "model-a"
+
+
+@pytest.mark.asyncio
+async def test_should_require_synced_team_for_a_catalog_project(
+    valid_yunguan_response, mock_prisma_client, mock_user_api_key_cache
+):
+    settings = {
+        "enable_yunguan_auth": True,
+        "yunguan_base_url": "https://zjic.example",
+        "yunguan_require_synced_model_projects": True,
+    }
+    mock_prisma_client.db.litellm_teamtable.find_many = AsyncMock(return_value=[])
+    module = "litellm.proxy.auth.yunguan_auth"
+    with (
+        patch(
+            f"{module}.verify_sk_with_yunguan",
+            AsyncMock(return_value=(valid_yunguan_response, None)),
+        ),
+        patch(f"{module}.is_yunguan_model_project", AsyncMock(return_value=True)),
+        patch(f"{module}.create_or_get_key_for_yunguan", AsyncMock()) as create_key,
+    ):
+        result, error = await yunguan_auth_fallback(
+            "sk-test", "model-a", settings, mock_prisma_client, mock_user_api_key_cache
+        )
+    assert result is None
+    assert error == "YUNGUAN_TEAM_NOT_SYNCED"
+    create_key.assert_not_awaited()
+
+
+def test_should_enforce_synced_model_list_for_client_fallbacks():
+    from litellm.proxy._types import LiteLLM_TeamTableCachedObj, ProxyException
+    from litellm.proxy.auth.user_api_key_auth import enforce_yunguan_team_models
+
+    team = LiteLLM_TeamTableCachedObj(team_id="team-test", models=["model-a"])
+    token = UserAPIKeyAuth(team_id="team-test")
+    data = {
+        "model": "model-a",
+        "router_settings_override": {"fallbacks": [{"model-a": ["model-b"]}]},
+    }
+    with pytest.raises(ProxyException) as denied:
+        enforce_yunguan_team_models(team, token, data, "/chat/completions", None, None)
+    assert denied.value.code == "403"
+    assert "model-b" in denied.value.message
+    team.models = []
+    enforce_yunguan_team_models(team, token, data, "/chat/completions", None, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", [False, True])
+async def test_should_use_synced_team_on_first_use(
+    blocked, valid_yunguan_response, mock_prisma_client, mock_user_api_key_cache
+):
+    settings = {
+        "enable_yunguan_auth": True,
+        "yunguan_base_url": "https://zjic.example",
+        "yunguan_require_synced_model_projects": True,
+    }
+    team = MagicMock(
+        team_id="synced-team",
+        blocked=blocked,
+        metadata={
+            "yunguan_project_id": valid_yunguan_response.project_id,
+            "yunguan_model_project_synced": True,
+        },
+    )
+    mock_prisma_client.db.litellm_teamtable.find_many = AsyncMock(return_value=[team])
+    token = UserAPIKeyAuth(team_id="synced-team")
+    module = "litellm.proxy.auth.yunguan_auth"
+    with (
+        patch(
+            f"{module}.verify_sk_with_yunguan",
+            AsyncMock(return_value=(valid_yunguan_response, None)),
+        ),
+        patch(f"{module}.is_yunguan_model_project", AsyncMock()) as catalog_lookup,
+        patch(
+            f"{module}.create_or_get_key_for_yunguan", AsyncMock(return_value=token)
+        ) as create_key,
+    ):
+        result, error = await yunguan_auth_fallback(
+            "sk-test", "model-a", settings, mock_prisma_client, mock_user_api_key_cache
+        )
+    catalog_lookup.assert_not_awaited()
+    if blocked:
+        assert (result, error) == (None, "YUNGUAN_TEAM_BLOCKED")
+        create_key.assert_not_awaited()
+    else:
+        assert (result, error) == (token, None)
+        assert create_key.await_args.kwargs["team_id"] == "synced-team"

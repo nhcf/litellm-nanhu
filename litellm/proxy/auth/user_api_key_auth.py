@@ -2035,6 +2035,48 @@ async def _run_centralized_common_checks(
         user_api_key_dict=user_api_key_auth_obj,
     )
 
+    from litellm.proxy.auth.yunguan_auth import (
+        SYNCED_MODEL_PROJECT,
+        YunguanAuthConfig,
+        is_yunguan_model_project,
+    )
+
+    if general_settings.get("yunguan_require_synced_model_projects") and (
+        team_object is None or isinstance(team_result, BaseException)
+    ):
+        metadata = user_api_key_auth_obj.metadata or {}
+        if metadata.get("yunguan_sk") is True:
+            project_id = metadata.get("yunguan_project_id")
+            config = YunguanAuthConfig.from_general_settings(general_settings)
+            if not isinstance(project_id, str) or not project_id or config is None:
+                raise HTTPException(
+                    status_code=403, detail="Missing ZJIC project binding"
+                )
+            try:
+                managed = await is_yunguan_model_project(project_id, config)
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=503, detail="ZJIC project membership lookup failed"
+                ) from exc
+            if managed:
+                raise HTTPException(
+                    status_code=403, detail="ZJIC project team is not bound"
+                )
+
+    if team_object is not None and (team_object.metadata or {}).get(
+        SYNCED_MODEL_PROJECT
+    ) is True:
+        user_api_key_auth_obj.team_metadata = team_object.metadata
+        user_api_key_auth_obj.team_models = team_object.models
+        enforce_yunguan_team_models(
+            team_object=team_object,
+            valid_token=user_api_key_auth_obj,
+            request_data=request_data,
+            route=route,
+            request=request,
+            llm_router=llm_router,
+        )
+
     _ = await common_checks(
         request=request,
         request_body=request_data,
@@ -2433,6 +2475,44 @@ async def _enforce_key_and_fallback_model_access(
                 model=_name,
                 llm_router=llm_router,
                 user_model=None,
+            )
+
+
+def enforce_yunguan_team_models(
+    team_object: LiteLLM_TeamTableCachedObj,
+    valid_token: UserAPIKeyAuth,
+    request_data: dict,
+    route: str,
+    request: Optional[Request],
+    llm_router: Optional[Any],
+) -> None:
+    """Apply the synchronized model list independently of access-group grants."""
+    allowed = set(team_object.models or [])
+    if not allowed:
+        return
+
+    requested = _get_model_from_request_context(
+        request_data=request_data, route=route, request=request
+    )
+    names = [requested] if isinstance(requested, str) else list(requested or [])
+    overrides = request_data.get("router_settings_override")
+    for field in ROUTER_FALLBACK_FIELDS:
+        names.extend(iter_router_fallback_model_names(request_data.get(field)))
+        if isinstance(overrides, dict):
+            names.extend(iter_router_fallback_model_names(overrides.get(field)))
+
+    team_aliases = valid_token.team_model_aliases or {}
+    for name in names:
+        resolved = team_aliases.get(name, name)
+        resolved = (litellm.model_alias_map or {}).get(resolved, resolved)
+        if llm_router is not None:
+            resolved = llm_router._get_model_from_alias(resolved) or resolved
+        if resolved not in allowed:
+            raise ProxyException(
+                message=f"Team not allowed to access model {name}",
+                type=ProxyErrorTypes.team_model_access_denied,
+                param="model",
+                code=403,
             )
 
 
