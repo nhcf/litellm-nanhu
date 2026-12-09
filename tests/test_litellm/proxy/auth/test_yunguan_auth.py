@@ -568,3 +568,128 @@ async def test_should_use_synced_team_on_first_use(
     else:
         assert (result, error) == (token, None)
         assert create_key.await_args.kwargs["team_id"] == "synced-team"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["existing", "blocked", "missing"])
+async def test_whitelisted_project_reuses_only_its_existing_team(
+    state, valid_yunguan_response, mock_prisma_client, mock_user_api_key_cache
+):
+    settings = {
+        "enable_yunguan_auth": True,
+        "yunguan_base_url": "https://zjic.example",
+        "yunguan_require_synced_model_projects": True,
+        "yunguan_model_project_skip_ids": [f" {valid_yunguan_response.project_id} "],
+    }
+    team = MagicMock(
+        team_id="manual-team",
+        blocked=state == "blocked",
+        metadata={"yunguan_project_id": valid_yunguan_response.project_id},
+    )
+    mock_prisma_client.db.litellm_teamtable.find_many = AsyncMock(
+        return_value=[] if state == "missing" else [team]
+    )
+    token = UserAPIKeyAuth(team_id="manual-team")
+    module = "litellm.proxy.auth.yunguan_auth"
+    with (
+        patch(
+            f"{module}.verify_sk_with_yunguan",
+            AsyncMock(return_value=(valid_yunguan_response, None)),
+        ),
+        patch(f"{module}.is_yunguan_model_project", AsyncMock()) as catalog_lookup,
+        patch(f"{module}.get_or_create_team_for_yunguan", AsyncMock()) as create_team,
+        patch(
+            f"{module}.create_or_get_key_for_yunguan", AsyncMock(return_value=token)
+        ) as create_key,
+    ):
+        result, error = await yunguan_auth_fallback(
+            "sk-test", "model-a", settings, mock_prisma_client, mock_user_api_key_cache
+        )
+    catalog_lookup.assert_not_awaited()
+    create_team.assert_not_awaited()
+    if state == "existing":
+        assert (result, error) == (token, None)
+        assert create_key.await_args.kwargs["team_id"] == "manual-team"
+    else:
+        assert result is None
+        assert error == (
+            "YUNGUAN_TEAM_BLOCKED" if state == "blocked" else "YUNGUAN_TEAM_NOT_FOUND"
+        )
+        create_key.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_zjic_model_project_supports_service_signature(monkeypatch, valid_config):
+    from litellm.proxy.auth.yunguan_auth import is_yunguan_model_project
+
+    monkeypatch.delenv("YUNGUAN_MODEL_PROJECT_SSO_AUTHORIZATION", raising=False)
+    monkeypatch.delenv("YUNGUAN_MODEL_PROJECT_SSO_COOKIE", raising=False)
+    monkeypatch.setenv("YUNGUAN_MODEL_PROJECT_ACCESS_KEY", "test-access")
+    monkeypatch.setenv("YUNGUAN_MODEL_PROJECT_SECRET_KEY", "test-secret")
+    response = MagicMock()
+    response.json.return_value = {
+        "code": "200",
+        "data": {"result": [{"projectId": "pr-test"}], "page": {"total": 1}},
+    }
+    with patch("litellm.proxy.auth.yunguan_auth.httpx.AsyncClient") as factory:
+        client = factory.return_value.__aenter__.return_value
+        client.post = AsyncMock(return_value=response)
+        assert await is_yunguan_model_project("pr-test", valid_config) is True
+    headers = client.post.await_args.kwargs["headers"]
+    assert headers["X-Api-Key"] == "test-access"
+    assert (
+        headers["Authorization"]
+        == hashlib.md5(
+            b'{"pageNumber":"1","pageSize":"10","secretKey":"test-secret"}'
+        ).hexdigest()
+    )
+
+
+def test_zjic_router_checks_the_same_alias_target_it_routes_to(monkeypatch):
+    import litellm
+
+    monkeypatch.setattr(litellm, "model_alias_map", {"public-alias": "model-a"})
+    router = litellm.Router(
+        model_list=[
+            {"model_name": model, "litellm_params": {"model": f"openai/{model}"}}
+            for model in ["model-a", "model-b"]
+        ],
+        model_group_alias={"public-alias": "model-b"},
+    )
+    auth = UserAPIKeyAuth(
+        team_metadata={"yunguan_model_project_synced": True}, team_models=["model-a"]
+    )
+    kwargs = {"metadata": {"user_api_key_auth": auth}}
+    with pytest.raises(litellm.PermissionDeniedError):
+        router._common_checks_available_deployment(
+            "public-alias", request_kwargs=kwargs
+        )
+    auth.team_models = ["model-b"]
+    model, _ = router._common_checks_available_deployment(
+        "public-alias", request_kwargs=kwargs
+    )
+    assert model == "model-b"
+
+
+@pytest.mark.asyncio
+async def test_zjic_model_catalog_intersects_the_key_and_team_policy():
+    from litellm import Router
+    from litellm.proxy.utils import get_available_models_for_user
+
+    router = Router(
+        model_list=[
+            {"model_name": model, "litellm_params": {"model": f"openai/{model}"}}
+            for model in ["model-a", "model-b"]
+        ]
+    )
+    auth = UserAPIKeyAuth(
+        models=["model-a", "model-b"],
+        team_models=["model-a", "offline-model"],
+        team_metadata={"yunguan_model_project_synced": True},
+    )
+    assert await get_available_models_for_user(auth, router, {}, None) == ["model-a"]
+    auth.team_models = []
+    assert await get_available_models_for_user(auth, router, {}, None) == [
+        "model-a",
+        "model-b",
+    ]

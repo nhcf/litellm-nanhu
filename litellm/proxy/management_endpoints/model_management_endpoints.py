@@ -20,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
-from litellm.constants import LITELLM_PROXY_ADMIN_NAME
+from litellm.constants import LITELLM_PROXY_ADMIN_NAME, SYNCED_MODEL_PROJECT
 from litellm.proxy._types import (
     CommonProxyErrors,
     LiteLLM_ProxyModelTable,
@@ -37,7 +37,10 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
-from litellm.proxy.management_endpoints.common_utils import _is_user_team_admin
+from litellm.proxy.management_endpoints.common_utils import (
+    _is_user_team_admin,
+    require_zjic_team_policy_admin,
+)
 from litellm.proxy.management_endpoints.team_endpoints import (
     team_model_add,
     team_model_delete,
@@ -627,7 +630,12 @@ class ModelManagementAuthChecks:
             and user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
         ):
             return True
-        elif team_obj is None or not _is_user_team_admin(
+        if team_obj is not None:
+            require_zjic_team_policy_admin(
+                user_api_key_dict,
+                managed=(team_obj.metadata or {}).get(SYNCED_MODEL_PROJECT) is True,
+            )
+        if team_obj is None or not _is_user_team_admin(
             user_api_key_dict=user_api_key_dict, team_obj=team_obj
         ):
             raise HTTPException(

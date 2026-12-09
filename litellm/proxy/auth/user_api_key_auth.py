@@ -2035,8 +2035,8 @@ async def _run_centralized_common_checks(
         user_api_key_dict=user_api_key_auth_obj,
     )
 
+    from litellm.constants import SYNCED_MODEL_PROJECT
     from litellm.proxy.auth.yunguan_auth import (
-        SYNCED_MODEL_PROJECT,
         YunguanAuthConfig,
         is_yunguan_model_project,
     )
@@ -2053,7 +2053,10 @@ async def _run_centralized_common_checks(
                     status_code=403, detail="Missing ZJIC project binding"
                 )
             try:
-                managed = await is_yunguan_model_project(project_id, config)
+                managed = (
+                    project_id in config.skip_sync_project_ids
+                    or await is_yunguan_model_project(project_id, config)
+                )
             except Exception as exc:
                 raise HTTPException(
                     status_code=503, detail="ZJIC project membership lookup failed"
@@ -2504,9 +2507,10 @@ def enforce_yunguan_team_models(
     team_aliases = valid_token.team_model_aliases or {}
     for name in names:
         resolved = team_aliases.get(name, name)
-        resolved = (litellm.model_alias_map or {}).get(resolved, resolved)
         if llm_router is not None:
-            resolved = llm_router._get_model_from_alias(resolved) or resolved
+            resolved = llm_router.resolve_zjic_model_name(resolved)
+        else:
+            resolved = (litellm.model_alias_map or {}).get(resolved, resolved)
         if resolved not in allowed:
             raise ProxyException(
                 message=f"Team not allowed to access model {name}",

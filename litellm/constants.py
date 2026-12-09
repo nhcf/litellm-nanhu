@@ -4,6 +4,16 @@ from typing import List, Literal, Optional
 
 from litellm.litellm_core_utils.env_utils import get_env_int
 
+SYNCED_MODEL_PROJECT = "yunguan_model_project_synced"
+ZJIC_TEAM_POLICY_METADATA = frozenset(
+    {
+        SYNCED_MODEL_PROJECT,
+        "yunguan_model_project_sync_blocked",
+        "yunguan_project_id",
+        "yunguan_source",
+    }
+)
+
 DEFAULT_HEALTH_CHECK_PROMPT = str(
     os.getenv("DEFAULT_HEALTH_CHECK_PROMPT", "test from litellm")
 )

@@ -7943,3 +7943,37 @@ async def test_team_member_me_returns_404_for_unknown_team(mock_db_client):
                 user_api_key_dict=caller_auth,
             )
     assert exc_info.value.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_zjic_team_admin_cannot_add_models_to_managed_team(mock_db_client):
+    from fastapi import HTTPException
+
+    from litellm.proxy._types import TeamModelAddRequest
+    from litellm.proxy.management_endpoints.team_endpoints import team_model_add
+
+    existing = LiteLLM_TeamTable(
+        team_id="team-test",
+        models=["model-a"],
+        metadata={"yunguan_model_project_synced": True},
+    )
+    mock_db_client.db.litellm_teamtable.find_unique = AsyncMock(return_value=existing)
+    mock_db_client.db.litellm_teamtable.update = AsyncMock()
+    caller = UserAPIKeyAuth(
+        user_id="team-admin", user_role=LitellmUserRoles.INTERNAL_USER
+    )
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", mock_db_client),
+        patch(
+            "litellm.proxy.management_endpoints.team_endpoints._is_user_team_admin",
+            return_value=True,
+        ),
+        pytest.raises(HTTPException) as denied,
+    ):
+        await team_model_add(
+            data=TeamModelAddRequest(team_id=existing.team_id, models=["model-b"]),
+            http_request=MagicMock(),
+            user_api_key_dict=caller,
+        )
+    assert denied.value.status_code == 403
+    mock_db_client.db.litellm_teamtable.update.assert_not_awaited()
