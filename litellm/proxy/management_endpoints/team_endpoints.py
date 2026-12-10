@@ -23,6 +23,7 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+from litellm.constants import SYNCED_MODEL_PROJECT, ZJIC_TEAM_POLICY_METADATA
 from litellm.proxy._types import (
     BlockTeamRequest,
     CommonProxyErrors,
@@ -72,6 +73,7 @@ from litellm.proxy.auth.auth_checks import (
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.management_endpoints.common_utils import (
+    require_zjic_team_policy_admin,
     _is_user_org_admin_for_team,
     _is_user_team_admin,
     _set_object_metadata_field,
@@ -899,6 +901,8 @@ async def new_team(  # noqa: PLR0915
     ```
     """
     try:
+        require_zjic_team_policy_admin(user_api_key_dict, metadata=data.metadata)
+
         from litellm.proxy.proxy_server import (
             _license_check,
             create_audit_log_for_update,
@@ -1755,6 +1759,35 @@ async def update_team(  # noqa: PLR0915
                 )
 
         updated_kv = data.json(exclude_unset=True)
+        team_metadata = (
+            LiteLLM_TeamTable(**existing_team_row.model_dump()).metadata or {}
+        )
+        policy_fields = {
+            "models",
+            "blocked",
+            "team_alias",
+            "model_aliases",
+            "access_group_ids",
+            "router_settings",
+            "model_id",
+        }
+        require_zjic_team_policy_admin(
+            user_api_key_dict,
+            managed=team_metadata.get(SYNCED_MODEL_PROJECT) is True
+            and bool(policy_fields.intersection(updated_kv)),
+            metadata=updated_kv.get("metadata"),
+        )
+        if (
+            "metadata" in updated_kv
+            and user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN
+        ):
+            protected = {
+                key: team_metadata[key]
+                for key in ZJIC_TEAM_POLICY_METADATA
+                if key in team_metadata
+            }
+            if protected:
+                updated_kv["metadata"] = {**(updated_kv["metadata"] or {}), **protected}
 
         # Drop server-owned metadata keys from caller input so they can only
         # be written by the same code path that creates the underlying rows.
@@ -3081,6 +3114,11 @@ async def delete_team(
             user_api_key_dict=user_api_key_dict,
         )
 
+        require_zjic_team_policy_admin(
+            user_api_key_dict,
+            managed=(team_row_pydantic.metadata or {}).get(SYNCED_MODEL_PROJECT)
+            is True,
+        )
         team_rows.append(team_row_pydantic)
 
     await _persist_deleted_team_records(
@@ -3648,9 +3686,11 @@ async def block_team(
         )
 
     # Verify caller has access to manage this team
-    await _verify_team_access(
-        team_obj=LiteLLM_TeamTable(**existing_team.model_dump()),
-        user_api_key_dict=user_api_key_dict,
+    team_obj = LiteLLM_TeamTable(**existing_team.model_dump())
+    await _verify_team_access(team_obj=team_obj, user_api_key_dict=user_api_key_dict)
+    require_zjic_team_policy_admin(
+        user_api_key_dict,
+        managed=(team_obj.metadata or {}).get(SYNCED_MODEL_PROJECT) is True,
     )
 
     record = await prisma_client.db.litellm_teamtable.update(
@@ -3700,9 +3740,11 @@ async def unblock_team(
         )
 
     # Verify caller has access to manage this team
-    await _verify_team_access(
-        team_obj=LiteLLM_TeamTable(**existing_team.model_dump()),
-        user_api_key_dict=user_api_key_dict,
+    team_obj = LiteLLM_TeamTable(**existing_team.model_dump())
+    await _verify_team_access(team_obj=team_obj, user_api_key_dict=user_api_key_dict)
+    require_zjic_team_policy_admin(
+        user_api_key_dict,
+        managed=(team_obj.metadata or {}).get(SYNCED_MODEL_PROJECT) is True,
     )
 
     record = await prisma_client.db.litellm_teamtable.update(
@@ -4557,6 +4599,10 @@ async def team_model_add(
         )
 
     team_obj = LiteLLM_TeamTable(**team_row.model_dump())
+    require_zjic_team_policy_admin(
+        user_api_key_dict,
+        managed=(team_obj.metadata or {}).get(SYNCED_MODEL_PROJECT) is True,
+    )
 
     # Authorization check - only proxy admin, team admin, or org admin can add models
     if (
@@ -4628,6 +4674,10 @@ async def team_model_delete(
         )
 
     team_obj = LiteLLM_TeamTable(**team_row.model_dump())
+    require_zjic_team_policy_admin(
+        user_api_key_dict,
+        managed=(team_obj.metadata or {}).get(SYNCED_MODEL_PROJECT) is True,
+    )
 
     # Authorization check - only proxy admin, team admin, or org admin can remove models
     if (

@@ -55,6 +55,7 @@ from litellm.caching.caching import (
     RedisClusterCache,
 )
 from litellm.constants import (
+    SYNCED_MODEL_PROJECT,
     DEFAULT_HEALTH_CHECK_INTERVAL,
     DEFAULT_HEALTH_CHECK_STALENESS_MULTIPLIER,
     DEFAULT_MAX_LRU_CACHE_SIZE,
@@ -9733,6 +9734,29 @@ class Router:
 
         return None
 
+    def resolve_zjic_model_name(self, model: str) -> str:
+        """Resolve the model name used by both ZJIC authorization and routing."""
+        deployment = (
+            self.get_deployment(model_id=model) if self.has_model_id(model) else None
+        )
+        if deployment is not None:
+            return deployment.model_info.team_public_model_name or deployment.model_name
+        return self._get_model_from_alias(model) or (litellm.model_alias_map or {}).get(
+            model, model
+        )
+
+    @staticmethod
+    def _check_synced_team_model(model: str, allowed: set[str]) -> None:
+        if model not in allowed:
+            raise litellm.PermissionDeniedError(
+                message=f"Team not allowed to access model {model}",
+                model=model,
+                llm_provider="",
+                response=httpx.Response(
+                    403, request=httpx.Request("POST", "https://litellm.local")
+                ),
+            )
+
     def _common_checks_available_deployment(
         self,
         model: str,
@@ -9753,32 +9777,61 @@ class Router:
         """
 
         request_team_id: Optional[str] = None
+        synced_team_models: Optional[set[str]] = None
         if request_kwargs is not None:
             metadata = request_kwargs.get("metadata") or {}
             litellm_metadata = request_kwargs.get("litellm_metadata") or {}
             request_team_id = metadata.get(
                 "user_api_key_team_id"
             ) or litellm_metadata.get("user_api_key_team_id")
+            auth = metadata.get("user_api_key_auth") or litellm_metadata.get(
+                "user_api_key_auth"
+            )
+            team_metadata = getattr(auth, "team_metadata", None) or {}
+            if team_metadata.get(SYNCED_MODEL_PROJECT) is True:
+                allowed = getattr(auth, "team_models", None) or []
+                if allowed:
+                    request_team_id = getattr(auth, "team_id", None)
+                    synced_team_models = set(allowed)
+                    resolved = self.resolve_zjic_model_name(model)
+                    self._check_synced_team_model(resolved, synced_team_models)
+                    if not specific_deployment and not self.has_model_id(model):
+                        model = resolved
         # check if aliases set on litellm model alias map
         if specific_deployment is True:
-            return model, self._get_deployment_by_litellm_model(model=model)
+            deployments = self._get_deployment_by_litellm_model(model=model)
+            if synced_team_models is not None:
+                self._check_synced_team_deployments(
+                    deployments, synced_team_models, request_team_id
+                )
+            return model, deployments
         elif self.has_model_id(model):
             deployment = self.get_deployment(model_id=model)
             if deployment is not None:
                 deployment_model = deployment.litellm_params.model
-                return deployment_model, deployment.model_dump(exclude_none=True)
+                selected = deployment.model_dump(exclude_none=True)
+                if synced_team_models is not None:
+                    self._check_synced_team_deployments(
+                        selected, synced_team_models, request_team_id
+                    )
+                return deployment_model, selected
             raise ValueError(
                 f"LiteLLM Router: Trying to call specific deployment, but Model ID :{model} does not exist in Model ID map"
             )
 
-        _model_from_alias = self._get_model_from_alias(model=model)
-        if _model_from_alias is not None:
-            model = _model_from_alias
+        if synced_team_models is None:
+            _model_from_alias = self._get_model_from_alias(model=model)
+            if _model_from_alias is not None:
+                model = _model_from_alias
 
         early = self._try_early_resolve_deployments_for_model_not_in_names(
             model=model, request_team_id=request_team_id
         )
         if early is not None:
+            if synced_team_models is not None:
+                self._check_synced_team_deployments(
+                    early[1], synced_team_models, request_team_id
+                )
             return early
 
         ## get healthy deployments
@@ -9838,6 +9891,9 @@ class Router:
             ):
                 fallback_model = self._get_first_default_fallback()
                 if fallback_model:
+                    if synced_team_models is not None:
+                        fallback_model = self.resolve_zjic_model_name(fallback_model)
+                        self._check_synced_team_model(fallback_model, synced_team_models)
                     verbose_router_logger.info(
                         f"Model '{model}' not found. Attempting to use default fallback model '{fallback_model}'."
                     )
@@ -9872,12 +9928,26 @@ class Router:
                     llm_provider="",
                 )
 
-        if litellm.model_alias_map and model in litellm.model_alias_map:
+        if synced_team_models is not None:
+            self._check_synced_team_deployments(
+                healthy_deployments, synced_team_models, request_team_id
+            )
+        elif litellm.model_alias_map and model in litellm.model_alias_map:
             model = litellm.model_alias_map[
                 model
             ]  # update the model to the actual value if an alias has been passed in
 
         return model, healthy_deployments
+
+    def _check_synced_team_deployments(
+        self, deployments: Union[list, dict], allowed: set[str], team_id: Optional[str]
+    ) -> None:
+        candidates = [deployments] if isinstance(deployments, dict) else deployments
+        for deployment in candidates:
+            metadata = deployment.get("model_info") or {}
+            name = metadata.get("team_public_model_name") or deployment["model_name"]
+            owned = metadata.get("team_id") in {None, team_id}
+            self._check_synced_team_model(name, allowed if owned else set())
 
     def _filter_deployments_by_model_access_groups(
         self,

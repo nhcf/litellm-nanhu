@@ -27,7 +27,11 @@ from typing import (
 )
 
 from litellm import _custom_logger_compatible_callbacks_literal
-from litellm.constants import DEFAULT_MODEL_CREATED_AT_TIME, MAX_TEAM_LIST_LIMIT
+from litellm.constants import (
+    DEFAULT_MODEL_CREATED_AT_TIME,
+    MAX_TEAM_LIST_LIMIT,
+    SYNCED_MODEL_PROJECT,
+)
 from litellm.proxy._types import (
     DB_CONNECTION_ERROR_TYPES,
     CommonProxyErrors,
@@ -5867,10 +5871,12 @@ async def get_available_models_for_user(
 
     # Get team models
     team_models: List[str] = user_api_key_dict.team_models
+    team_metadata = user_api_key_dict.team_metadata or {}
+    effective_team_id = user_api_key_dict.team_id
+    team_aliases = user_api_key_dict.team_model_aliases or {}
 
     # If specific team_id is provided, validate and get team models
     if team_id and prisma_client and proxy_logging_obj and user_api_key_cache:
-        key_models = []
         team_object = await get_team_object(
             team_id=team_id,
             prisma_client=prisma_client,
@@ -5881,7 +5887,18 @@ async def get_available_models_for_user(
             user_api_key_dict=user_api_key_dict, team_table=team_object
         )
         team_models = team_object.models
+        team_metadata = team_object.metadata or {}
+        effective_team_id = team_object.team_id
+        if (
+            team_metadata.get(SYNCED_MODEL_PROJECT) is not True
+            or team_object.team_id != user_api_key_dict.team_id
+        ):
+            key_models = []
+            team_aliases = {}
 
+    synced_models = (
+        set(team_models) if team_metadata.get(SYNCED_MODEL_PROJECT) is True else set()
+    )
     team_models = get_team_models(
         team_models=team_models,
         proxy_model_list=proxy_model_list,
@@ -5903,6 +5920,22 @@ async def get_available_models_for_user(
         only_model_access_groups=only_model_access_groups,
     )
 
+    if synced_models:
+        if llm_router is None:
+            return []
+        return [
+            name
+            for name in all_models
+            if (
+                resolved := llm_router.resolve_zjic_model_name(
+                    team_aliases.get(name, name)
+                )
+            )
+            in synced_models
+            and llm_router._get_all_deployments(
+                model_name=resolved, team_id=effective_team_id
+            )
+        ]
     return all_models
 
 

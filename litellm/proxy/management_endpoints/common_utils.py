@@ -4,6 +4,7 @@ from fastapi import HTTPException, status
 
 from litellm._logging import verbose_proxy_logger
 from litellm.caching import DualCache
+from litellm.constants import ZJIC_TEAM_POLICY_METADATA
 from litellm.proxy._types import (
     KeyRequestBase,
     LiteLLM_ManagementEndpoint_MetadataFields,
@@ -23,6 +24,21 @@ from litellm.proxy.utils import _premium_user_check
 if TYPE_CHECKING:
     from litellm.proxy._types import NewProjectRequest, UpdateProjectRequest
     from litellm.proxy.utils import PrismaClient, ProxyLogging
+
+
+def require_zjic_team_policy_admin(
+    caller: UserAPIKeyAuth,
+    *,
+    managed: bool = False,
+    metadata: Optional[dict] = None,
+) -> None:
+    if caller.user_role == LitellmUserRoles.PROXY_ADMIN:
+        return
+    if managed or ZJIC_TEAM_POLICY_METADATA.intersection(metadata or {}):
+        raise HTTPException(
+            status_code=403,
+            detail="Only a proxy admin can modify ZJIC Team policy",
+        )
 
 
 def require_caller_user_id_for_non_admin(
